@@ -1,0 +1,15 @@
+# Build output
+dist/
+*.new.exe
+
+# Local notification helpers are not part of this app
+agent-kakao-notify/
+agent-telegram-notify/
+
+# Editor and OS files
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
