@@ -631,8 +631,130 @@ namespace CodexUsageTray
         }
     }
 
+    internal static class ClaudeLimits
+    {
+        public static List<RateWindow> Fetch()
+        {
+            string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".local", "bin", "claude.exe");
+            var start = new ProcessStartInfo
+            {
+                FileName = File.Exists(exe) ? exe : "claude.exe",
+                Arguments = "-p --input-format stream-json --output-format stream-json --verbose " +
+                    "--no-session-persistence --strict-mcp-config --setting-sources \"\" --tools \"\"",
+                WorkingDirectory = Path.GetTempPath(),
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8
+            };
+            using (var process = Process.Start(start))
+            {
+                process.BeginErrorReadLine();
+                var output = Task.Factory.StartNew(() => process.StandardOutput.ReadToEnd());
+                using (var input = process.StandardInput)
+                    input.WriteLine("{\"type\":\"control_request\",\"request_id\":\"tray\",\"request\":{\"subtype\":\"get_usage\"}}");
+                if (!process.WaitForExit(20000))
+                {
+                    process.Kill();
+                    throw new TimeoutException();
+                }
+                if (!output.Wait(2000)) throw new TimeoutException();
+                return Parse(output.Result);
+            }
+        }
+
+        public static List<RateWindow> Parse(string output)
+        {
+            var result = new List<RateWindow>();
+            foreach (string line in output.Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                var message = JsonValues.Dict(new JavaScriptSerializer().DeserializeObject(line));
+                var envelope = JsonValues.Dict(JsonValues.Get(message, "response"));
+                if (JsonValues.String(envelope, "request_id") != "tray" ||
+                    JsonValues.String(envelope, "subtype") != "success") continue;
+                var response = JsonValues.Dict(JsonValues.Get(envelope, "response"));
+                var root = JsonValues.Dict(JsonValues.Get(response, "rate_limits"));
+                long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+                foreach (string key in new[] { "five_hour", "seven_day" })
+                {
+                    var value = JsonValues.Dict(JsonValues.Get(root, key));
+                    int? used = JsonValues.Int(value, "utilization");
+                    DateTimeOffset date;
+                    long? reset = null;
+                    if (DateTimeOffset.TryParse(JsonValues.String(value, "resets_at"), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal, out date))
+                        reset = (long)(date.UtcDateTime - new DateTime(1970, 1, 1)).TotalSeconds;
+                    if (used >= 0 && used <= 100 && (reset > now || (!reset.HasValue && used == 0)))
+                        result.Add(new RateWindow { Label = key == "five_hour" ? "5시간" : "주간",
+                            DurationMinutes = key == "five_hour" ? 300 : 10080,
+                            UsedPercent = used.Value, ResetsAt = reset });
+                }
+                break;
+            }
+            return result;
+        }
+    }
+
+    internal sealed class UsageMenu : ContextMenuStrip
+    {
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr window);
+
+        private readonly System.Windows.Forms.Timer outsideClick = new System.Windows.Forms.Timer { Interval = 25 };
+
+        public UsageMenu()
+        {
+            AutoClose = true;
+            outsideClick.Tick += delegate
+            {
+                if (Control.MouseButtons != MouseButtons.None)
+                    CloseIfOutside(Cursor.Position);
+            };
+        }
+
+        internal void CloseIfOutside(Point point)
+        {
+            if (!Bounds.Contains(point) && !Items.OfType<ToolStripDropDownItem>().Any(item =>
+                item.HasDropDownItems && item.DropDown.Visible && item.DropDown.Bounds.Contains(point)))
+                Close(ToolStripDropDownCloseReason.AppClicked);
+        }
+
+        protected override void OnOpening(System.ComponentModel.CancelEventArgs e)
+        {
+            // The taskbar badge normally uses WS_EX_NOACTIVATE.
+            if (SourceControl is UsageBadgeForm)
+                SetForegroundWindow(SourceControl.Handle);
+            base.OnOpening(e);
+        }
+
+        protected override void OnOpened(EventArgs e)
+        {
+            base.OnOpened(e);
+            outsideClick.Start();
+        }
+
+        protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
+        {
+            outsideClick.Stop();
+            base.OnClosed(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) outsideClick.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
     internal sealed class TrayApplicationContext : ApplicationContext
     {
+        private readonly ToolStripMenuItem claudeInfo = DisabledItem("Claude 조회 중…");
+        private readonly ToolStripMenuItem claudeFiveHour = DisabledItem("");
+        private readonly ToolStripMenuItem claudeWeekly = DisabledItem("");
+        private Task<List<RateWindow>> claudeTask;
+        private DateTime nextClaudeRefresh;
+        private DateTime lastClaudeRefresh;
+        private List<RateWindow> claudeWindows = new List<RateWindow>();
         private const string StartupValueName = "CodexUsageTray";
         private readonly NotifyIcon notifyIcon;
         private readonly UsageMonitor monitor;
@@ -666,16 +788,66 @@ namespace CodexUsageTray
                 refreshItem.Enabled = false;
                 statusItem.Text = "새로고침 중…";
                 monitor.Refresh();
+                RefreshClaude();
             };
 
             startupItem = new ToolStripMenuItem("Windows 시작 시 실행");
             startupItem.Checked = StartupRegistration.IsEnabled(StartupValueName);
             startupItem.Click += ToggleStartup;
 
+            var resetPositionsItem = new ToolStripMenuItem("배지 위치 초기화");
+            resetPositionsItem.Click += delegate
+            {
+                foreach (var screenBadge in badges)
+                    screenBadge.ResetPosition();
+            };
+
             var exitItem = new ToolStripMenuItem("종료");
             exitItem.Click += delegate { ExitThread(); };
 
-            var menu = new ContextMenuStrip();
+            var menu = new UsageMenu();
+            var lockItem = new ToolStripMenuItem("이 화면 배지 위치 고정");
+            var coordinatesItem = new ToolStripMenuItem("이 화면 배지 좌표 입력…");
+            var limitItem = new ToolStripMenuItem("이 화면 표시 한도");
+            var autoItem = new ToolStripMenuItem("자동 (잔여율이 낮은 한도)");
+            var fiveHourItem = new ToolStripMenuItem("5시간 제한");
+            var weeklyItem = new ToolStripMenuItem("주간 제한");
+            limitItem.DropDownItems.AddRange(new ToolStripItem[] { autoItem, fiveHourItem, weeklyItem });
+            UsageBadgeForm selectedBadge = null;
+            var services = new ToolStripMenuItem("이 화면 표시 서비스");
+            foreach (BadgeServices mode in Enum.GetValues(typeof(BadgeServices)))
+            {
+                var choice = mode;
+                var option = new ToolStripMenuItem(choice == BadgeServices.Both ? "둘 다" :
+                    choice == BadgeServices.Codex ? "Codex만" : "Claude만") { Tag = choice };
+                option.Click += delegate
+                {
+                    if (selectedBadge != null) selectedBadge.SetServices(choice);
+                    else foreach (var badge in badges) badge.SetServices(choice);
+                };
+                services.DropDownItems.Add(option);
+            }
+            menu.Opening += delegate
+            {
+                selectedBadge = menu.SourceControl as UsageBadgeForm;
+                services.Text = selectedBadge == null ? "모든 화면 표시 서비스" : "이 화면 표시 서비스";
+                foreach (ToolStripMenuItem option in services.DropDownItems)
+                {
+                    var choice = (BadgeServices)option.Tag;
+                    option.Checked = selectedBadge != null ? selectedBadge.Services == choice :
+                        badges.All(badge => badge.Services == choice);
+                }
+                lockItem.Enabled = coordinatesItem.Enabled = limitItem.Enabled = selectedBadge != null;
+                lockItem.Checked = selectedBadge != null && selectedBadge.PositionLocked;
+                autoItem.Checked = selectedBadge != null && selectedBadge.LimitDuration == 0;
+                fiveHourItem.Checked = selectedBadge != null && selectedBadge.LimitDuration == 300;
+                weeklyItem.Checked = selectedBadge != null && selectedBadge.LimitDuration == 10080;
+            };
+            lockItem.Click += delegate { if (selectedBadge != null) selectedBadge.PositionLocked = !selectedBadge.PositionLocked; };
+            coordinatesItem.Click += delegate { if (selectedBadge != null) selectedBadge.EditPosition(); };
+            autoItem.Click += delegate { if (selectedBadge != null) { selectedBadge.SetLimitDuration(0); RenderSnapshot(); } };
+            fiveHourItem.Click += delegate { if (selectedBadge != null) { selectedBadge.SetLimitDuration(300); RenderSnapshot(); } };
+            weeklyItem.Click += delegate { if (selectedBadge != null) { selectedBadge.SetLimitDuration(10080); RenderSnapshot(); } };
             menu.Items.Add(Heading("Codex 사용량"));
             menu.Items.Add(firstWindowItem);
             menu.Items.Add(secondWindowItem);
@@ -685,8 +857,19 @@ namespace CodexUsageTray
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(statusItem);
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(Heading("Claude 잔여 한도"));
+            menu.Items.Add(claudeFiveHour);
+            menu.Items.Add(claudeWeekly);
+            claudeFiveHour.Visible = claudeWeekly.Visible = false;
+            menu.Items.Add(claudeInfo);
+            menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(refreshItem);
             menu.Items.Add(startupItem);
+            menu.Items.Add(lockItem);
+            menu.Items.Add(coordinatesItem);
+            menu.Items.Add(services);
+            menu.Items.Add(limitItem);
+            menu.Items.Add(resetPositionsItem);
             menu.Items.Add(exitItem);
 
             currentIcon = TrayIconRenderer.Create(null);
@@ -702,6 +885,7 @@ namespace CodexUsageTray
                 refreshItem.Enabled = false;
                 statusItem.Text = "새로고침 중…";
                 monitor.Refresh();
+                RefreshClaude();
             };
 
             monitor = new UsageMonitor();
@@ -715,6 +899,7 @@ namespace CodexUsageTray
             uiTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             uiTimer.Tick += UpdateUi;
             uiTimer.Start();
+            RefreshClaude();
         }
 
         private static ToolStripMenuItem Heading(string text)
@@ -729,6 +914,10 @@ namespace CodexUsageTray
 
         private void UpdateUi(object sender, EventArgs args)
         {
+            if (claudeTask != null && claudeTask.IsCompleted)
+                FinishClaude();
+            if (DateTime.UtcNow >= nextClaudeRefresh)
+                RefreshClaude();
             int version = monitor.Version;
             if (version != seenVersion)
             {
@@ -741,6 +930,47 @@ namespace CodexUsageTray
             {
                 RenderResetTime();
             }
+        }
+
+        private void RefreshClaude()
+        {
+            if (claudeTask != null) return;
+            nextClaudeRefresh = DateTime.UtcNow.AddMinutes(1);
+            claudeTask = Task.Factory.StartNew(() => ClaudeLimits.Fetch());
+        }
+
+        private void FinishClaude()
+        {
+            bool failed = claudeTask.Exception != null || claudeTask.Result.Count == 0;
+            if (!failed)
+            {
+                claudeWindows = claudeTask.Result;
+                lastClaudeRefresh = DateTime.Now;
+            }
+            else
+            {
+                long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+                claudeWindows.RemoveAll(w => w.ResetsAt <= now || DateTime.Now - lastClaudeRefresh > TimeSpan.FromMinutes(10));
+                nextClaudeRefresh = DateTime.UtcNow.AddMinutes(3);
+            }
+            claudeTask = null;
+            claudeInfo.Text = claudeWindows.Count == 0 ? "조회 실패 · Claude Code 버전과 로그인 확인" :
+                (failed ? "조회 실패 · 최근 수신 " : "최근 수신 ") + lastClaudeRefresh.ToString("HH:mm:ss");
+            SetClaudeRow(claudeFiveHour, 300);
+            SetClaudeRow(claudeWeekly, 10080);
+            foreach (var badge in badges)
+                badge.SetClaude(claudeWindows);
+        }
+
+        private void SetClaudeRow(ToolStripMenuItem row, int minutes)
+        {
+            var w = UsageBadgeForm.SelectWindow(claudeWindows, minutes);
+            row.Visible = w != null;
+            if (w == null) return;
+            row.Text = w.Label + " 한도 잔여: " + w.RemainingPercent + "%" +
+                (w.ResetsAt.HasValue ? " · 초기화 " +
+                new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(w.ResetsAt.Value)
+                    .ToLocalTime().ToString("MM/dd HH:mm") : "");
         }
 
         private void RenderSnapshot()
@@ -783,7 +1013,9 @@ namespace CodexUsageTray
                 : current.Local.ContextRemainingPercent;
             ReplaceIcon(TrayIconRenderer.Create(iconPercent));
             foreach (var screenBadge in badges)
-                screenBadge.SetUsage(badgeWindow != null ? badgeWindow.Label : "Codex", iconPercent);
+                screenBadge.SetUsage(windows);
+            foreach (var screenBadge in badges)
+                screenBadge.SetClaude(claudeWindows);
 
             string rateText = iconPercent.HasValue ? iconPercent.Value + "%" : "?";
             string contextText = current.Local.ContextRemainingPercent.HasValue
@@ -895,21 +1127,43 @@ namespace CodexUsageTray
         }
     }
 
+    internal enum BadgeServices { Both, Codex, Claude }
+
     internal sealed class UsageBadgeForm : Form
     {
-        private int? remainingPercent;
-        private string usageLabel = "Codex";
+        private const int ColumnWidth = 84;
+        public BadgeServices Services { get; private set; }
+        private int BadgeWidth { get { return Services == BadgeServices.Both ? ColumnWidth * 2 : ColumnWidth; } }
+        private RateWindow codex;
+        private RateWindow claude;
+
+        public void SetClaude(List<RateWindow> windows)
+        {
+            claude = SelectWindow(windows, LimitDuration);
+            Invalidate();
+        }
         private readonly string screenDeviceName;
         private readonly Font regularFont;
         private readonly Font boldFont;
         private readonly System.Windows.Forms.Timer positionTimer;
+        private Point? savedOffset;
+        private Point dragStartCursor;
+        private Point dragStartLocation;
+        private bool dragging;
+        private bool editingPosition;
+        public bool PositionLocked { get; set; }
+        public int LimitDuration { get; private set; }
 
         public UsageBadgeForm(ContextMenuStrip menu, string deviceName)
         {
             screenDeviceName = deviceName;
+            savedOffset = BadgePositionStore.Load(deviceName);
+            LimitDuration = BadgePositionStore.LoadLimit(deviceName);
+            PositionLocked = true;
             AutoScaleMode = AutoScaleMode.None;
-            BackColor = Color.FromArgb(31, 32, 38);
-            ClientSize = new Size(168, 42);
+            BackColor = Color.FromArgb(9, 10, 13);
+            Services = BadgePositionStore.LoadServices(deviceName);
+            ClientSize = new Size(BadgeWidth, 42);
             ContextMenuStrip = menu;
             DoubleBuffered = true;
             FormBorderStyle = FormBorderStyle.None;
@@ -919,14 +1173,25 @@ namespace CodexUsageTray
             StartPosition = FormStartPosition.Manual;
             Text = "Codex Usage Badge " + deviceName;
             TopMost = true;
-            regularFont = new Font("Malgun Gothic", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
-            boldFont = new Font("Malgun Gothic", 9.0f, FontStyle.Bold, GraphicsUnit.Point);
+            regularFont = new Font("Segoe UI", 10f, FontStyle.Regular, GraphicsUnit.Pixel);
+            boldFont = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel);
 
             UpdateShape();
             Reposition();
+            if (!savedOffset.HasValue)
+            {
+                Rectangle bounds = GetScreen().Bounds;
+                SavePosition(new Point(Left - bounds.Left, Top - bounds.Top));
+            }
             SystemEvents.DisplaySettingsChanged += HandleDisplaySettingsChanged;
             positionTimer = new System.Windows.Forms.Timer { Interval = 2000 };
-            positionTimer.Tick += delegate { Reposition(); };
+            positionTimer.Tick += delegate
+            {
+                if (!savedOffset.HasValue)
+                    Reposition();
+                else if (!dragging && !editingPosition && (ContextMenuStrip == null || !ContextMenuStrip.Visible))
+                    NativeWindowPosition.KeepOnTop(Handle);
+            };
             positionTimer.Start();
         }
 
@@ -947,12 +1212,175 @@ namespace CodexUsageTray
             }
         }
 
-        public void SetUsage(string label, int? value)
+        public void SetUsage(List<RateWindow> windows)
         {
-            usageLabel = string.IsNullOrWhiteSpace(label) ? "Codex" : label;
-            remainingPercent = value;
+            codex = SelectWindow(windows, LimitDuration);
             Invalidate();
+        }
+
+        public static RateWindow SelectWindow(List<RateWindow> windows, int duration)
+        {
+            return duration == 0 ? windows.OrderBy(item => item.RemainingPercent).FirstOrDefault()
+                : windows.FirstOrDefault(item => item.DurationMinutes == duration);
+        }
+
+        public void SetServices(BadgeServices services)
+        {
+            try
+            {
+                BadgePositionStore.SaveServices(screenDeviceName, services);
+                Services = services;
+                Width = BadgeWidth;
+                Reposition();
+                Invalidate();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("표시 서비스를 저장하지 못했습니다: " + ex.Message, "사용량",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        public void SetLimitDuration(int duration)
+        {
+            try
+            {
+                BadgePositionStore.SaveLimit(screenDeviceName, duration);
+                LimitDuration = duration;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("한도 선택을 저장하지 못했습니다: " + ex.Message, "Codex 사용량",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || PositionLocked)
+                return;
+            dragging = true;
+            dragStartCursor = Cursor.Position;
+            dragStartLocation = Location;
+            Capture = true;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (!dragging)
+                return;
+            Point cursor = Cursor.Position;
+            Point position = ClampToScreen(new Point(dragStartLocation.X + cursor.X - dragStartCursor.X,
+                dragStartLocation.Y + cursor.Y - dragStartCursor.Y));
+            NativeWindowPosition.SetTopMost(Handle, position.X, position.Y, Width, Height);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (!dragging || e.Button != MouseButtons.Left)
+                return;
+            dragging = false;
+            Capture = false;
+            Rectangle bounds = GetScreen().Bounds;
+            SavePosition(new Point(Left - bounds.Left, Top - bounds.Top));
+        }
+
+        private void SavePosition(Point offset)
+        {
+            try
+            {
+                BadgePositionStore.Save(screenDeviceName, offset);
+                savedOffset = offset;
+                Reposition();
+            }
+            catch (Exception ex)
+            {
+                Reposition();
+                MessageBox.Show("배지 위치를 저장하지 못했습니다: " + ex.Message, "Codex 사용량",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        public static Point NudgePosition(Point position, Keys key, Size maximum)
+        {
+            switch (key)
+            {
+                case Keys.Left: position.X--; break;
+                case Keys.Right: position.X++; break;
+                case Keys.Up: position.Y--; break;
+                case Keys.Down: position.Y++; break;
+            }
+            return new Point(Math.Max(0, Math.Min(position.X, maximum.Width)),
+                Math.Max(0, Math.Min(position.Y, maximum.Height)));
+        }
+
+        public void EditPosition()
+        {
+            Rectangle bounds = GetScreen().Bounds;
+            using (var dialog = new PositionDialog { Text = "배지 좌표 (화면 왼쪽 위 기준)", ClientSize = new Size(300, 185),
+                FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.Manual,
+                Location = new Point(bounds.Left + (bounds.Width - 300) / 2, bounds.Top + (bounds.Height - 185) / 2),
+                MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, TopMost = true })
+            using (var xInput = new NumericUpDown { Left = 95, Top = 20, Width = 175, Minimum = 0,
+                Maximum = Math.Max(0, bounds.Width - Width), Value = Math.Max(0, Math.Min(Left - bounds.Left, Math.Max(0, bounds.Width - Width))) })
+            using (var yInput = new NumericUpDown { Left = 95, Top = 58, Width = 175, Minimum = 0,
+                Maximum = Math.Max(0, bounds.Height - Height), Value = Math.Max(0, Math.Min(Top - bounds.Top, Math.Max(0, bounds.Height - Height))) })
+            using (var ok = new Button { Text = "저장", Left = 110, Top = 140, Width = 75, DialogResult = DialogResult.OK })
+            using (var cancel = new Button { Text = "취소", Left = 195, Top = 140, Width = 75, DialogResult = DialogResult.Cancel })
+            {
+                dialog.Controls.Add(new Label { Text = "X 좌표", Left = 20, Top = 23, AutoSize = true });
+                dialog.Controls.Add(new Label { Text = "Y 좌표", Left = 20, Top = 61, AutoSize = true });
+                dialog.Controls.Add(new Label { Text = "방향키: 1픽셀 이동 · Enter: 저장 · Esc: 취소", Left = 20, Top = 105, AutoSize = true });
+                dialog.Controls.AddRange(new Control[] { xInput, yInput, ok, cancel });
+                dialog.AcceptButton = ok;
+                dialog.CancelButton = cancel;
+                EventHandler preview = delegate
+                {
+                    NativeWindowPosition.SetTopMost(Handle, bounds.Left + (int)xInput.Value,
+                        bounds.Top + (int)yInput.Value, Width, Height);
+                };
+                xInput.ValueChanged += preview;
+                yInput.ValueChanged += preview;
+                dialog.Nudge = delegate(Keys key)
+                {
+                    Point next = NudgePosition(new Point((int)xInput.Value, (int)yInput.Value), key,
+                        new Size((int)xInput.Maximum, (int)yInput.Maximum));
+                    xInput.Value = next.X;
+                    yInput.Value = next.Y;
+                };
+                editingPosition = true;
+                DialogResult result;
+                try { result = dialog.ShowDialog(); }
+                finally { editingPosition = false; }
+                if (result == DialogResult.OK)
+                {
+                    SavePosition(new Point((int)xInput.Value, (int)yInput.Value));
+                    PositionLocked = true;
+                }
+                else
+                {
+                    Reposition();
+                }
+            }
+        }
+
+        public void ResetPosition()
+        {
+            try { BadgePositionStore.Remove(screenDeviceName); }
+            catch (Exception ex)
+            {
+                MessageBox.Show("배지 위치를 초기화하지 못했습니다: " + ex.Message, "Codex 사용량",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            savedOffset = null;
             Reposition();
+            Rectangle bounds = GetScreen().Bounds;
+            SavePosition(new Point(Left - bounds.Left, Top - bounds.Top));
+            PositionLocked = true;
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -960,37 +1388,56 @@ namespace CodexUsageTray
             base.OnPaint(e);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
 
-            Color accent = !remainingPercent.HasValue
-                ? Color.FromArgb(130, 140, 150)
-                : remainingPercent.Value >= 50
-                    ? Color.FromArgb(52, 199, 112)
-                    : remainingPercent.Value >= 20
-                        ? Color.FromArgb(255, 184, 45)
-                        : Color.FromArgb(255, 92, 92);
-
             using (var border = new Pen(Color.FromArgb(78, 84, 91), 1f))
-                e.Graphics.DrawRoundedRectangle(border, new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), 10f);
-
-            string text = remainingPercent.HasValue
-                ? usageLabel + " 사용량 " + remainingPercent.Value.ToString(CultureInfo.InvariantCulture) + "% 남음"
-                : usageLabel + " 사용량 확인 중";
-            var textRect = new Rectangle(12, 3, Width - 24, 25);
-            TextRenderer.DrawText(e.Graphics, text, boldFont, textRect, Color.FromArgb(244, 246, 248),
-                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
-
-            var trackRect = new RectangleF(12, 31, Width - 24, 5);
-            using (var trackPath = UsageBadgeFormRoundedPath.Create(trackRect, 2.5f))
-            using (var trackBrush = new SolidBrush(Color.FromArgb(68, 70, 80)))
-                e.Graphics.FillPath(trackBrush, trackPath);
-
-            if (remainingPercent.HasValue && remainingPercent.Value > 0)
             {
-                float fillWidth = Math.Max(5f, trackRect.Width * remainingPercent.Value / 100f);
-                var fillRect = new RectangleF(trackRect.X, trackRect.Y, fillWidth, trackRect.Height);
-                using (var fillPath = UsageBadgeFormRoundedPath.Create(fillRect, 2.5f))
-                using (var fillBrush = new SolidBrush(accent))
-                    e.Graphics.FillPath(fillBrush, fillPath);
+                e.Graphics.DrawRoundedRectangle(border, new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), 10f);
+                if (Services == BadgeServices.Both)
+                    e.Graphics.DrawLine(border, ColumnWidth, 6, ColumnWidth, Height - 6);
             }
+            if (Services != BadgeServices.Claude)
+                DrawQuota(e.Graphics, 0, codex, Color.FromArgb(21, 31, 56), Color.FromArgb(71, 104, 185));
+            if (Services != BadgeServices.Codex)
+                DrawQuota(e.Graphics, Width - ColumnWidth, claude, Color.FromArgb(60, 33, 26), Color.FromArgb(232, 125, 89));
+        }
+
+        private void DrawQuota(Graphics graphics, int x, RateWindow window, Color trackColor, Color accent)
+        {
+            int center = x + ColumnWidth / 2;
+            var circle = new RectangleF(center - 12.75f, 2.25f, 25.5f, 25.5f);
+            const float stroke = 3f;
+            using (var track = new Pen(trackColor, stroke))
+            using (var progress = new Pen(accent, stroke))
+            {
+                graphics.DrawEllipse(track, circle);
+                if (window != null && window.RemainingPercent == 100)
+                    graphics.DrawEllipse(progress, circle);
+                else if (window != null && window.RemainingPercent > 0)
+                {
+                    progress.StartCap = progress.EndCap = LineCap.Round;
+                    // Leave room for both rounded ends so a nearly full ring still has a gap.
+                    float cap = (float)(Math.Asin(stroke / circle.Width) * 180 / Math.PI);
+                    graphics.DrawArc(progress, circle, -90 + cap,
+                        Math.Max(0.1f, 3.6f * window.RemainingPercent - 2 * cap));
+                }
+            }
+            string value = window == null ? "--" : window.RemainingPercent + "%";
+            long? duration = window == null ? (long?)LimitDuration : window.DurationMinutes;
+            string period = duration == 300 ? "5h" : duration == 10080 ? "7d" :
+                window == null ? "" : window.Label;
+            string caption = period + " reset --:--";
+            if (window != null && window.ResetsAt.HasValue)
+            {
+                var reset = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                    .AddSeconds(window.ResetsAt.Value).ToLocalTime();
+                caption = period + (duration == 10080 || reset.Date != DateTime.Today
+                    ? reset.ToString(" MM'/'dd HH:mm") : reset.ToString(" 'reset at' HH:mm"));
+            }
+            var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+            TextRenderer.DrawText(graphics, value, value.Length == 4 ? regularFont : boldFont,
+                new Rectangle(center - 18, 0, 36, 30), Color.White, flags);
+            TextRenderer.DrawText(graphics, caption, regularFont, new Rectangle(x, 29, ColumnWidth, 12),
+                Color.FromArgb(194, 195, 201), flags);
         }
 
         protected override void OnResize(EventArgs e)
@@ -1032,6 +1479,15 @@ namespace CodexUsageTray
 
         private void Reposition()
         {
+            if (dragging)
+                return;
+            if (savedOffset.HasValue)
+            {
+                Rectangle bounds = GetScreen().Bounds;
+                Point position = ClampToScreen(new Point(bounds.Left + savedOffset.Value.X, bounds.Top + savedOffset.Value.Y));
+                NativeWindowPosition.SetTopMost(Handle, position.X, position.Y, Width, Height);
+                return;
+            }
             Rectangle taskbar;
             Rectangle tray;
             bool hasTray;
@@ -1045,9 +1501,21 @@ namespace CodexUsageTray
                 return;
             }
 
-            Screen fallbackScreen = Screen.AllScreens.FirstOrDefault(item => item.DeviceName == screenDeviceName) ?? Screen.PrimaryScreen;
+            Screen fallbackScreen = GetScreen();
             Rectangle area = fallbackScreen.WorkingArea;
             NativeWindowPosition.SetTopMost(Handle, area.Right - Width - 12, area.Bottom - Height - 10, Width, Height);
+        }
+
+        private Screen GetScreen()
+        {
+            return Screen.AllScreens.FirstOrDefault(item => item.DeviceName == screenDeviceName) ?? Screen.PrimaryScreen;
+        }
+
+        private Point ClampToScreen(Point position)
+        {
+            Rectangle bounds = GetScreen().Bounds;
+            return new Point(Math.Max(bounds.Left, Math.Min(position.X, Math.Max(bounds.Left, bounds.Right - Width))),
+                Math.Max(bounds.Top, Math.Min(position.Y, Math.Max(bounds.Top, bounds.Bottom - Height))));
         }
 
         protected override void Dispose(bool disposing)
@@ -1061,6 +1529,113 @@ namespace CodexUsageTray
                 boldFont.Dispose();
             }
             base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class PositionDialog : Form
+    {
+        public Action<Keys> Nudge;
+
+        protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+        {
+            if (Nudge != null && (keyData == Keys.Left || keyData == Keys.Right || keyData == Keys.Up || keyData == Keys.Down))
+            {
+                Nudge(keyData);
+                return true;
+            }
+            return base.ProcessCmdKey(ref message, keyData);
+        }
+    }
+
+    internal static class BadgePositionStore
+    {
+        private const string KeyPath = "Software\\CodexUsageTray\\BadgePositions";
+        private const string LimitKeyPath = "Software\\CodexUsageTray\\BadgeLimits";
+        private const string ServicesKeyPath = "Software\\CodexUsageTray\\BadgeServices";
+
+        public static BadgeServices LoadServices(string deviceName)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(ServicesKeyPath))
+                {
+                    object value = key == null ? null : key.GetValue(deviceName);
+                    if (value is int && Enum.IsDefined(typeof(BadgeServices), value))
+                        return (BadgeServices)(int)value;
+                }
+            }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
+            catch (IOException) { }
+            return BadgeServices.Both;
+        }
+
+        public static void SaveServices(string deviceName, BadgeServices services)
+        {
+            if (!Enum.IsDefined(typeof(BadgeServices), services))
+                throw new ArgumentOutOfRangeException("services");
+            using (var key = Registry.CurrentUser.CreateSubKey(ServicesKeyPath))
+                key.SetValue(deviceName, (int)services, RegistryValueKind.DWord);
+        }
+
+        public static int LoadLimit(string deviceName)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(LimitKeyPath, false))
+                {
+                    object value = key == null ? null : key.GetValue(deviceName);
+                    if (value is int && ((int)value == 300 || (int)value == 10080))
+                        return (int)value;
+                }
+            }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
+            catch (IOException) { }
+            return 0;
+        }
+
+        public static void SaveLimit(string deviceName, int duration)
+        {
+            if (duration != 0 && duration != 300 && duration != 10080)
+                throw new ArgumentOutOfRangeException("duration");
+            using (var key = Registry.CurrentUser.CreateSubKey(LimitKeyPath))
+                key.SetValue(deviceName, duration, RegistryValueKind.DWord);
+        }
+
+        public static Point? Load(string deviceName)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(KeyPath, false))
+                {
+                    string value = key == null ? null : key.GetValue(deviceName) as string;
+                    string[] parts = value == null ? new string[0] : value.Split(',');
+                    int x, y;
+                    if (parts.Length == 2 && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out x) &&
+                        int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out y))
+                        return new Point(x, y);
+                }
+            }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
+            catch (IOException) { }
+            return null;
+        }
+
+        public static void Save(string deviceName, Point position)
+        {
+            using (var key = Registry.CurrentUser.CreateSubKey(KeyPath))
+                key.SetValue(deviceName, position.X.ToString(CultureInfo.InvariantCulture) + "," + position.Y.ToString(CultureInfo.InvariantCulture));
+        }
+
+        public static void Remove(string deviceName)
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(KeyPath, true))
+            {
+                if (key != null)
+                    key.DeleteValue(deviceName, false);
+            }
         }
     }
 
@@ -1146,6 +1721,8 @@ namespace CodexUsageTray
         private static readonly IntPtr HwndTopMost = new IntPtr(-1);
         private const uint SwpNoActivate = 0x0010;
         private const uint SwpShowWindow = 0x0040;
+        private const uint SwpNoMove = 0x0002;
+        private const uint SwpNoSize = 0x0001;
 
         [DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
@@ -1153,6 +1730,11 @@ namespace CodexUsageTray
         public static void SetTopMost(IntPtr window, int x, int y, int width, int height)
         {
             SetWindowPos(window, HwndTopMost, x, y, width, height, SwpNoActivate | SwpShowWindow);
+        }
+
+        public static void KeepOnTop(IntPtr window)
+        {
+            SetWindowPos(window, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
         }
     }
 
