@@ -568,11 +568,13 @@ namespace CodexUsageTray
             while (!stopEvent.WaitOne(0))
             {
                 var local = LocalSessionReader.ReadLatest();
+                if (stopEvent.WaitOne(0)) break;
                 AccountSnapshot account;
                 try
                 {
                     if (client == null)
                         client = new CodexAppServerClient();
+                    if (stopEvent.WaitOne(0)) break;
                     account = client.FetchRateLimits();
                 }
                 catch (Exception ex)
@@ -600,6 +602,8 @@ namespace CodexUsageTray
                     break;
             }
             DisposeClient();
+            stopEvent.Dispose();
+            refreshEvent.Dispose();
         }
 
         private static string CleanError(string message)
@@ -621,19 +625,21 @@ namespace CodexUsageTray
         public void Dispose()
         {
             stopEvent.Set();
-            refreshEvent.Set();
             var current = client;
             if (current != null)
                 current.Dispose();
-            thread.Join(3000);
-            stopEvent.Dispose();
-            refreshEvent.Dispose();
+            thread.Join(250);
         }
     }
 
     internal static class ClaudeLimits
     {
         public static List<RateWindow> Fetch()
+        {
+            return Fetch(CancellationToken.None);
+        }
+
+        public static List<RateWindow> Fetch(CancellationToken token)
         {
             string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 ".local", "bin", "claude.exe");
@@ -647,7 +653,14 @@ namespace CodexUsageTray
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8
             };
+            token.ThrowIfCancellationRequested();
             using (var process = Process.Start(start))
+            using (token.Register(delegate
+            {
+                try { if (!process.HasExited) process.Kill(); }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }))
             {
                 process.BeginErrorReadLine();
                 var output = Task.Factory.StartNew(() => process.StandardOutput.ReadToEnd());
@@ -757,7 +770,10 @@ namespace CodexUsageTray
         private List<RateWindow> claudeWindows = new List<RateWindow>();
         private const string StartupValueName = "CodexUsageTray";
         private readonly NotifyIcon notifyIcon;
-        private readonly UsageMonitor monitor;
+        private UsageMonitor monitor;
+        private CancellationTokenSource claudeStop;
+        private readonly ToolStripItem[] codexRows;
+        private readonly ToolStripItem[] claudeRows;
         private readonly System.Windows.Forms.Timer uiTimer;
         private readonly ToolStripMenuItem firstWindowItem;
         private readonly ToolStripMenuItem secondWindowItem;
@@ -772,7 +788,9 @@ namespace CodexUsageTray
         private CombinedSnapshot current;
         private Icon currentIcon;
 
-        public TrayApplicationContext()
+        public TrayApplicationContext() : this(Screen.AllScreens.Select(screen => screen.DeviceName)) { }
+
+        internal TrayApplicationContext(IEnumerable<string> deviceNames)
         {
             firstWindowItem = DisabledItem("계정 한도: 조회 중…");
             secondWindowItem = DisabledItem(string.Empty);
@@ -783,13 +801,7 @@ namespace CodexUsageTray
             statusItem = DisabledItem("Codex에 연결 중…");
 
             refreshItem = new ToolStripMenuItem("지금 새로고침");
-            refreshItem.Click += delegate
-            {
-                refreshItem.Enabled = false;
-                statusItem.Text = "새로고침 중…";
-                monitor.Refresh();
-                RefreshClaude();
-            };
+            refreshItem.Click += delegate { RefreshActive(); };
 
             startupItem = new ToolStripMenuItem("Windows 시작 시 실행");
             startupItem.Checked = StartupRegistration.IsEnabled(StartupValueName);
@@ -824,6 +836,7 @@ namespace CodexUsageTray
                 {
                     if (selectedBadge != null) selectedBadge.SetServices(choice);
                     else foreach (var badge in badges) badge.SetServices(choice);
+                    ApplyServices();
                 };
                 services.DropDownItems.Add(option);
             }
@@ -848,21 +861,12 @@ namespace CodexUsageTray
             autoItem.Click += delegate { if (selectedBadge != null) { selectedBadge.SetLimitDuration(0); RenderSnapshot(); } };
             fiveHourItem.Click += delegate { if (selectedBadge != null) { selectedBadge.SetLimitDuration(300); RenderSnapshot(); } };
             weeklyItem.Click += delegate { if (selectedBadge != null) { selectedBadge.SetLimitDuration(10080); RenderSnapshot(); } };
-            menu.Items.Add(Heading("Codex 사용량"));
-            menu.Items.Add(firstWindowItem);
-            menu.Items.Add(secondWindowItem);
-            menu.Items.Add(contextItem);
-            menu.Items.Add(resetCreditsItem);
-            menu.Items.Add(resetTimeItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(statusItem);
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(Heading("Claude 잔여 한도"));
-            menu.Items.Add(claudeFiveHour);
-            menu.Items.Add(claudeWeekly);
-            claudeFiveHour.Visible = claudeWeekly.Visible = false;
-            menu.Items.Add(claudeInfo);
-            menu.Items.Add(new ToolStripSeparator());
+            codexRows = new ToolStripItem[] { Heading("Codex 사용량"), firstWindowItem, secondWindowItem,
+                contextItem, resetCreditsItem, resetTimeItem, new ToolStripSeparator(), statusItem, new ToolStripSeparator() };
+            claudeRows = new ToolStripItem[] { Heading("Claude 잔여 한도"), claudeFiveHour, claudeWeekly,
+                claudeInfo, new ToolStripSeparator() };
+            menu.Items.AddRange(codexRows);
+            menu.Items.AddRange(claudeRows);
             menu.Items.Add(refreshItem);
             menu.Items.Add(startupItem);
             menu.Items.Add(lockItem);
@@ -876,30 +880,84 @@ namespace CodexUsageTray
             notifyIcon = new NotifyIcon
             {
                 Icon = currentIcon,
-                Text = "Codex 사용량 조회 중",
+                Text = "사용량 조회 중",
                 ContextMenuStrip = menu,
                 Visible = true
             };
-            notifyIcon.DoubleClick += delegate
-            {
-                refreshItem.Enabled = false;
-                statusItem.Text = "새로고침 중…";
-                monitor.Refresh();
-                RefreshClaude();
-            };
+            notifyIcon.DoubleClick += delegate { RefreshActive(); };
 
-            monitor = new UsageMonitor();
             badges = new List<UsageBadgeForm>();
-            foreach (Screen screen in Screen.AllScreens)
+            foreach (string deviceName in deviceNames)
             {
-                var screenBadge = new UsageBadgeForm(menu, screen.DeviceName);
+                var screenBadge = new UsageBadgeForm(menu, deviceName);
                 screenBadge.Show();
                 badges.Add(screenBadge);
             }
             uiTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             uiTimer.Tick += UpdateUi;
             uiTimer.Start();
+            ApplyServices();
+        }
+
+        private void RefreshActive()
+        {
+            if (monitor != null)
+            {
+                statusItem.Text = "새로고침 중…";
+                monitor.Refresh();
+            }
             RefreshClaude();
+            refreshItem.Enabled = false;
+        }
+
+        private void ApplyServices()
+        {
+            bool codex = badges.Any(b => b.Services != BadgeServices.Claude);
+            bool claude = badges.Any(b => b.Services != BadgeServices.Codex);
+            if (codex != (monitor != null))
+            {
+                if (codex)
+                {
+                    seenVersion = 0;
+                    firstWindowItem.Text = "계정 한도: 조회 중…";
+                    contextItem.Text = "현재 작업: 조회 중…";
+                    resetCreditsItem.Text = "초기화권: 조회 중…";
+                    resetTimeItem.Text = "다음 초기화: 조회 중…";
+                    statusItem.Text = "Codex에 연결 중…";
+                    notifyIcon.Text = "Codex 사용량 조회 중";
+                    ReplaceIcon(TrayIconRenderer.Create(null));
+                    monitor = new UsageMonitor();
+                }
+                else
+                {
+                    monitor.Dispose();
+                    monitor = null;
+                    current = null;
+                }
+            }
+            if (claude && claudeStop == null)
+            {
+                claudeStop = new CancellationTokenSource();
+                claudeInfo.Text = "Claude 조회 중…";
+                RefreshClaude();
+            }
+            else if (!claude) StopClaude();
+
+            foreach (var row in codexRows) row.Visible = codex;
+            secondWindowItem.Visible = current != null && current.Account.Windows.Count > 1;
+            foreach (var row in claudeRows) row.Visible = claude;
+            refreshItem.Enabled = true;
+            RenderSnapshot();
+        }
+
+        private void StopClaude()
+        {
+            if (claudeStop == null) return;
+            claudeStop.Cancel();
+            claudeStop.Dispose();
+            claudeStop = null;
+            claudeTask = null;
+            claudeWindows.Clear();
         }
 
         private static ToolStripMenuItem Heading(string text)
@@ -916,8 +974,9 @@ namespace CodexUsageTray
         {
             if (claudeTask != null && claudeTask.IsCompleted)
                 FinishClaude();
-            if (DateTime.UtcNow >= nextClaudeRefresh)
+            if (claudeStop != null && DateTime.UtcNow >= nextClaudeRefresh)
                 RefreshClaude();
+            if (monitor == null) return;
             int version = monitor.Version;
             if (version != seenVersion)
             {
@@ -934,14 +993,19 @@ namespace CodexUsageTray
 
         private void RefreshClaude()
         {
-            if (claudeTask != null) return;
+            if (claudeStop == null || claudeTask != null) return;
+            var token = claudeStop.Token;
             nextClaudeRefresh = DateTime.UtcNow.AddMinutes(1);
-            claudeTask = Task.Factory.StartNew(() => ClaudeLimits.Fetch());
+            claudeTask = Task.Factory.StartNew(() =>
+            {
+                try { return ClaudeLimits.Fetch(token); }
+                catch (Exception) { return new List<RateWindow>(); }
+            });
         }
 
         private void FinishClaude()
         {
-            bool failed = claudeTask.Exception != null || claudeTask.Result.Count == 0;
+            bool failed = claudeTask.Result.Count == 0;
             if (!failed)
             {
                 claudeWindows = claudeTask.Result;
@@ -956,10 +1020,22 @@ namespace CodexUsageTray
             claudeTask = null;
             claudeInfo.Text = claudeWindows.Count == 0 ? "조회 실패 · Claude Code 버전과 로그인 확인" :
                 (failed ? "조회 실패 · 최근 수신 " : "최근 수신 ") + lastClaudeRefresh.ToString("HH:mm:ss");
+            if (monitor == null) refreshItem.Enabled = true;
+            RenderClaude();
+        }
+
+        private void RenderClaude()
+        {
             SetClaudeRow(claudeFiveHour, 300);
             SetClaudeRow(claudeWeekly, 10080);
             foreach (var badge in badges)
                 badge.SetClaude(claudeWindows);
+            if (monitor == null)
+            {
+                var window = UsageBadgeForm.SelectWindow(claudeWindows, 0);
+                ReplaceIcon(TrayIconRenderer.Create(window == null ? (int?)null : window.RemainingPercent));
+                notifyIcon.Text = window == null ? claudeInfo.Text : "Claude " + window.RemainingPercent + "%";
+            }
         }
 
         private void SetClaudeRow(ToolStripMenuItem row, int minutes)
@@ -975,8 +1051,12 @@ namespace CodexUsageTray
 
         private void RenderSnapshot()
         {
+            RenderClaude();
             if (current == null || current.Account == null || current.Local == null)
+            {
+                foreach (var badge in badges) badge.SetUsage(new List<RateWindow>());
                 return;
+            }
 
             var windows = current.Account.Windows;
             firstWindowItem.Text = windows.Count > 0
@@ -1014,8 +1094,6 @@ namespace CodexUsageTray
             ReplaceIcon(TrayIconRenderer.Create(iconPercent));
             foreach (var screenBadge in badges)
                 screenBadge.SetUsage(windows);
-            foreach (var screenBadge in badges)
-                screenBadge.SetClaude(claudeWindows);
 
             string rateText = iconPercent.HasValue ? iconPercent.Value + "%" : "?";
             string contextText = current.Local.ContextRemainingPercent.HasValue
@@ -1103,7 +1181,8 @@ namespace CodexUsageTray
         protected override void ExitThreadCore()
         {
             uiTimer.Stop();
-            monitor.Dispose();
+            if (monitor != null) monitor.Dispose();
+            StopClaude();
             foreach (var screenBadge in badges)
             {
                 screenBadge.Close();
