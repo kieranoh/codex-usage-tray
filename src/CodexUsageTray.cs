@@ -840,9 +840,28 @@ namespace CodexUsageTray
                 };
                 services.DropDownItems.Add(option);
             }
+            var sizes = new ToolStripMenuItem("이 화면 배지 크기");
+            foreach (int percent in UsageBadgeForm.ScaleOptions)
+            {
+                int choice = percent;
+                var option = new ToolStripMenuItem(choice == 100 ? "100% (기본)" : choice + "%") { Tag = choice };
+                option.Click += delegate
+                {
+                    if (selectedBadge != null) selectedBadge.SetScalePercent(choice);
+                    else foreach (var badge in badges) badge.SetScalePercent(choice);
+                };
+                sizes.DropDownItems.Add(option);
+            }
             menu.Opening += delegate
             {
                 selectedBadge = menu.SourceControl as UsageBadgeForm;
+                sizes.Text = selectedBadge == null ? "모든 화면 배지 크기" : "이 화면 배지 크기";
+                foreach (ToolStripMenuItem option in sizes.DropDownItems)
+                {
+                    int percent = (int)option.Tag;
+                    option.Checked = selectedBadge != null ? selectedBadge.ScalePercent == percent :
+                        badges.All(badge => badge.ScalePercent == percent);
+                }
                 services.Text = selectedBadge == null ? "모든 화면 표시 서비스" : "이 화면 표시 서비스";
                 foreach (ToolStripMenuItem option in services.DropDownItems)
                 {
@@ -872,6 +891,7 @@ namespace CodexUsageTray
             menu.Items.Add(lockItem);
             menu.Items.Add(coordinatesItem);
             menu.Items.Add(services);
+            menu.Items.Add(sizes);
             menu.Items.Add(limitItem);
             menu.Items.Add(resetPositionsItem);
             menu.Items.Add(exitItem);
@@ -1210,7 +1230,11 @@ namespace CodexUsageTray
 
     internal sealed class UsageBadgeForm : Form
     {
-        private const int ColumnWidth = 84;
+        public static readonly int[] ScaleOptions = { 75, 90, 100, 110, 125, 150, 175, 200 };
+        public int ScalePercent { get; private set; }
+        private float Factor { get { return ScalePercent / 100f; } }
+        private int Pixels(int size) { return (int)Math.Round(size * Factor, MidpointRounding.AwayFromZero); }
+        private int ColumnWidth { get { return Pixels(84); } }
         public BadgeServices Services { get; private set; }
         private int BadgeWidth { get { return Services == BadgeServices.Both ? ColumnWidth * 2 : ColumnWidth; } }
         private RateWindow codex;
@@ -1222,8 +1246,9 @@ namespace CodexUsageTray
             Invalidate();
         }
         private readonly string screenDeviceName;
-        private readonly Font regularFont;
-        private readonly Font boldFont;
+        private Font regularFont;
+        private Font boldFont;
+        private Font fullPercentFont;
         private readonly System.Windows.Forms.Timer positionTimer;
         private Point? savedOffset;
         private Point dragStartCursor;
@@ -1242,7 +1267,7 @@ namespace CodexUsageTray
             AutoScaleMode = AutoScaleMode.None;
             BackColor = Color.FromArgb(9, 10, 13);
             Services = BadgePositionStore.LoadServices(deviceName);
-            ClientSize = new Size(BadgeWidth, 42);
+            ApplyScale(BadgePositionStore.LoadScale(deviceName));
             ContextMenuStrip = menu;
             DoubleBuffered = true;
             FormBorderStyle = FormBorderStyle.None;
@@ -1252,8 +1277,6 @@ namespace CodexUsageTray
             StartPosition = FormStartPosition.Manual;
             Text = "Codex Usage Badge " + deviceName;
             TopMost = true;
-            regularFont = new Font("Segoe UI", 10f, FontStyle.Regular, GraphicsUnit.Pixel);
-            boldFont = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel);
 
             UpdateShape();
             Reposition();
@@ -1301,6 +1324,34 @@ namespace CodexUsageTray
         {
             return duration == 0 ? windows.OrderBy(item => item.RemainingPercent).FirstOrDefault()
                 : windows.FirstOrDefault(item => item.DurationMinutes == duration);
+        }
+
+        private void ApplyScale(int percent)
+        {
+            ScalePercent = percent;
+            if (regularFont != null) regularFont.Dispose();
+            if (boldFont != null) boldFont.Dispose();
+            if (fullPercentFont != null) fullPercentFont.Dispose();
+            fullPercentFont = new Font("Segoe UI", 9f * Factor, FontStyle.Regular, GraphicsUnit.Pixel);
+            regularFont = new Font("Segoe UI", 10f * Factor, FontStyle.Regular, GraphicsUnit.Pixel);
+            boldFont = new Font("Segoe UI", 10f * Factor, FontStyle.Bold, GraphicsUnit.Pixel);
+            ClientSize = new Size(BadgeWidth, Pixels(42));
+        }
+
+        public void SetScalePercent(int percent)
+        {
+            try
+            {
+                BadgePositionStore.SaveScale(screenDeviceName, percent);
+                ApplyScale(percent);
+                Reposition();
+                Invalidate();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("배지 크기를 변경하지 못했습니다: " + ex.Message, "사용량",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         public void SetServices(BadgeServices services)
@@ -1469,9 +1520,9 @@ namespace CodexUsageTray
 
             using (var border = new Pen(Color.FromArgb(78, 84, 91), 1f))
             {
-                e.Graphics.DrawRoundedRectangle(border, new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), 10f);
+                e.Graphics.DrawRoundedRectangle(border, new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), 10f * Factor);
                 if (Services == BadgeServices.Both)
-                    e.Graphics.DrawLine(border, ColumnWidth, 6, ColumnWidth, Height - 6);
+                    e.Graphics.DrawLine(border, ColumnWidth, Pixels(6), ColumnWidth, Height - Pixels(6));
             }
             if (Services != BadgeServices.Claude)
                 DrawQuota(e.Graphics, 0, codex, Color.FromArgb(21, 31, 56), Color.FromArgb(71, 104, 185));
@@ -1481,9 +1532,9 @@ namespace CodexUsageTray
 
         private void DrawQuota(Graphics graphics, int x, RateWindow window, Color trackColor, Color accent)
         {
-            int center = x + ColumnWidth / 2;
-            var circle = new RectangleF(center - 12.75f, 2.25f, 25.5f, 25.5f);
-            const float stroke = 3f;
+            float center = x + ColumnWidth / 2f;
+            var circle = new RectangleF(center - 12.75f * Factor, 2.25f * Factor, 25.5f * Factor, 25.5f * Factor);
+            float stroke = 3f * Factor;
             using (var track = new Pen(trackColor, stroke))
             using (var progress = new Pen(accent, stroke))
             {
@@ -1513,9 +1564,11 @@ namespace CodexUsageTray
             }
             var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
-            TextRenderer.DrawText(graphics, value, value.Length == 4 ? regularFont : boldFont,
-                new Rectangle(center - 18, 0, 36, 30), Color.White, flags);
-            TextRenderer.DrawText(graphics, caption, regularFont, new Rectangle(x, 29, ColumnWidth, 12),
+            TextRenderer.DrawText(graphics, value, value.Length == 4 ? fullPercentFont : boldFont,
+                new Rectangle(x, 0, ColumnWidth, Pixels(30)), Color.White, flags);
+            if (TextRenderer.MeasureText(graphics, caption, regularFont, Size.Empty, flags).Width > ColumnWidth - 2)
+                caption = caption.Replace(" reset at ", " reset ");
+            TextRenderer.DrawText(graphics, caption, regularFont, new Rectangle(x, Pixels(29), ColumnWidth, Height - Pixels(29)),
                 Color.FromArgb(194, 195, 201), flags);
         }
 
@@ -1527,9 +1580,9 @@ namespace CodexUsageTray
 
         private void UpdateShape()
         {
-            if (Width <= 0 || Height <= 0)
+            if (Width <= 0 || Height <= 0 || ScalePercent == 0)
                 return;
-            using (var path = RoundedRectanglePath(new RectangleF(0, 0, Width, Height), 10f))
+            using (var path = RoundedRectanglePath(new RectangleF(0, 0, Width, Height), 10f * Factor))
             {
                 Region old = Region;
                 Region = new Region(path);
@@ -1606,6 +1659,7 @@ namespace CodexUsageTray
                 positionTimer.Dispose();
                 regularFont.Dispose();
                 boldFont.Dispose();
+                fullPercentFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -1631,6 +1685,30 @@ namespace CodexUsageTray
         private const string KeyPath = "Software\\CodexUsageTray\\BadgePositions";
         private const string LimitKeyPath = "Software\\CodexUsageTray\\BadgeLimits";
         private const string ServicesKeyPath = "Software\\CodexUsageTray\\BadgeServices";
+        private const string ScaleKeyPath = "Software\\CodexUsageTray\\BadgeScale";
+
+        public static int LoadScale(string deviceName)
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(ScaleKeyPath))
+                {
+                    object value = key == null ? null : key.GetValue(deviceName);
+                    if (value is int && UsageBadgeForm.ScaleOptions.Contains((int)value)) return (int)value;
+                }
+            }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
+            catch (IOException) { }
+            return 100;
+        }
+
+        public static void SaveScale(string deviceName, int percent)
+        {
+            if (!UsageBadgeForm.ScaleOptions.Contains(percent)) throw new ArgumentOutOfRangeException("percent");
+            using (var key = Registry.CurrentUser.CreateSubKey(ScaleKeyPath))
+                key.SetValue(deviceName, percent, RegistryValueKind.DWord);
+        }
 
         public static BadgeServices LoadServices(string deviceName)
         {

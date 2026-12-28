@@ -29,6 +29,20 @@ try {
     $badge = [Activator]::CreateInstance($badgeType, @([Windows.Forms.ContextMenuStrip]::new(), $first))
     try {
         if ($badge.Width -ne 168 -or $badge.Services.ToString() -ne 'Both') { throw 'Incorrect default' }
+        if ($badge.ScalePercent -ne 100 -or $badge.Height -ne 42) { throw 'Incorrect default scale' }
+        foreach ($percent in $badgeType::ScaleOptions) {
+            $badge.SetScalePercent($percent)
+            $column = [Math]::Round(84 * $percent / 100, [MidpointRounding]::AwayFromZero)
+            $height = [Math]::Round(42 * $percent / 100, [MidpointRounding]::AwayFromZero)
+            if ($badge.Width -ne 2 * $column -or $badge.Height -ne $height -or
+                $store::LoadScale($first) -ne $percent -or $store::LoadScale($second) -ne 100) {
+                throw "Incorrect scale or persistence at $percent%"
+            }
+            $badge.SetServices('Claude')
+            if ($badge.Width -ne $column -or $badge.Height -ne $height) { throw 'Incorrect single width' }
+            $badge.SetServices('Both')
+        }
+        $badge.SetScalePercent(100)
         foreach ($mode in @('Codex','Claude','Both')) {
             $badge.SetServices([Enum]::Parse($modeType, $mode))
             $expectedWidth = if ($mode -eq 'Both') { 168 } else { 84 }
@@ -123,6 +137,11 @@ try {
 finally {
     $remove.Invoke($null, @($first))
     $remove.Invoke($null, @($second))
+    $scaleKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\CodexUsageTray\BadgeScale', $true)
+    if ($scaleKey) {
+        $scaleKey.DeleteValue($first, $false)
+        $scaleKey.Dispose()
+    }
     $servicesKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\CodexUsageTray\BadgeServices', $true)
     if ($servicesKey) {
         $servicesKey.DeleteValue($first, $false)
